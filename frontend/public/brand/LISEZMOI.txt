@@ -1,0 +1,5 @@
+Déposez ici les logos exportés depuis Lovable (ou vos propres fichiers) :
+  restauai-logo.png       (logo, fond clair)
+  restauai-logo-dark.png  (logo, fond sombre)
+  restauai-logo-mark.png  (symbole seul, menu replié)
+Sans ces fichiers, un logo texte « RestauAI » est affiché.

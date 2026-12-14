@@ -1,0 +1,313 @@
+diff -ru -x outputs -x __pycache__ -x .pytest_cache -x models tv_orig/README.md tv/README.md
+--- tv_orig/README.md	2026-12-09 21:51:27.533178169 +0000
++++ tv/README.md	2026-12-09 21:56:15.817552037 +0000
+@@ -29,6 +29,15 @@
+ 
+ Chaque analyse complète se trouve dans son propre sous-dossier `outputs/`. Les fichiers sont conservés après redémarrage. Les imports temporaires sont dans `outputs/draft_*` et peuvent être supprimés après une analyse terminée. Les résultats d'une analyse incomplète ne sont pas affichés dans la liste. Les vidéos restent sur l'ordinateur qui héberge Streamlit ; utiliser uniquement des vidéos autorisées et limiter l'accès aux fichiers. L'interface n'a pas de mécanisme d'authentification ; ne pas exposer publiquement cette version.
+ 
++## Améliorations après le premier test (décembre 2026)
++
++- **Doublons de tables** : une proposition contenue à plus de 70 % dans une autre plus fiable est fusionnée (ex. T1 dans T2).
++- **Zones superposées** : l'application affiche un avertissement avec le pourcentage de recouvrement. Une personne présente dans deux zones n'est plus ignorée : elle est attribuée à la zone où elle est le plus au centre ; elle n'est comptée nulle part seulement en cas d'égalité.
++- **Point d'appui** : milieu hanches-genoux pour une personne assise, milieu des hanches sinon, bas de la boîte en dernier recours (au lieu du bas de la boîte, qui tombait souvent dans la zone de la table de devant).
++- **Postures** : angle tronc-cuisse quand les chevilles sont cachées ; « assise * » quand genoux et chevilles sont masqués par la table mais hanches et épaules visibles. Une occupation fondée surtout sur ces cas reste marquée incertaine (« ? »).
++- **FSM** : une personne ambiguë voisine ne masque plus un client assis bien attribué à la table.
++- `config/zones_restaurant_demo.json` : zones sans chevauchement pour `restaurant_demo.mp4` (596×336), à vérifier visuellement.
++
+ ## Architecture
+ 
+ - `app.py` : interface Streamlit.
+diff -ru -x outputs -x __pycache__ -x .pytest_cache -x models tv_orig/app.py tv/app.py
+--- tv_orig/app.py	2026-12-09 21:51:27.533740548 +0000
++++ tv/app.py	2026-12-09 21:55:06.509993407 +0000
+@@ -4,7 +4,7 @@
+ import cv2
+ import pandas as pd
+ import streamlit as st
+-from src.vision import video_info, detect_tables, propose_zones, rects_to_zones, validate_zones, draw
++from src.vision import video_info, detect_tables, propose_zones, rects_to_zones, validate_zones, draw, zone_overlaps
+ from src.pipeline import analyze
+ from src.management import correct, reserve, cancel, logs
+ 
+@@ -100,7 +100,7 @@
+     method=st.radio('Configuration des ROI',['Rectangles automatiques ou manuels','Importer des polygones JSON'],horizontal=True)
+     zones=None
+     if method.startswith('Rectangles'):
+-        pad=st.slider('Élargissement des zones autour des tables',0.,.80,.35,.05)
++        pad=st.slider('Élargissement des zones autour des tables',0.,.80,.15,.05)
+         defaults=propose_zones(tables,info['width'],info['height'],pad)
+         df=pd.DataFrame(defaults,columns=['table_id','x1','y1','x2','y2']).astype({'table_id':'str','x1':'float64','y1':'float64','x2':'float64','y2':'float64'})
+         if not len(df): st.caption('Ajoute une ligne par table avec les coordonnées en pixels, ou importe un fichier JSON.')
+@@ -110,16 +110,19 @@
+             except Exception as e: st.warning(str(e))
+     else:
+         zonefile=st.file_uploader('Fichier zones.json existant (même caméra, même résolution)',type=['json'])
+-        st.caption('Le fichier config/zones_demo.json fourni correspond à la vidéo de développement de six tables uniquement.')
++        st.caption('config/zones_demo.json correspond à la vidéo de développement de six tables (1280×720). config/zones_restaurant_demo.json correspond à la vidéo restaurant_demo.mp4 (596×336) du premier test.')
+         if zonefile:
+             try: zones=validate_zones(json.loads(zonefile.getvalue().decode('utf-8-sig')),info['width'],info['height'])
+             except Exception as e: st.error(str(e))
+     if zones:
+         st.image(draw(first,zones),channels='BGR',caption='Zones réellement utilisées pour l’analyse',use_container_width=True)
++        clashes=zone_overlaps(zones,info['width'],info['height'])
++        if clashes:
++            st.warning('Zones superposées (part de la plus petite zone) : '+', '.join(f'{a}/{b} {int(100*r)} %' for a,b,r in clashes)+'. Une personne dans deux zones est attribuée à la zone où elle est le plus au centre ; si les deux sont à égalité, elle n’est comptée nulle part. Resserre ces zones (une zone = une table et ses chaises) et supprime les doublons.')
+         st.download_button('Télécharger ces zones JSON',json.dumps(zones,ensure_ascii=False,indent=2).encode(),file_name='zones.json',mime='application/json')
+     confirmed=st.checkbox('Je confirme les zones et le cadrage fixe de cette vidéo',value=False)
+     st.header('4. Analyser les personnes et les états')
+-    st.caption('YOLO11n-Pose + filtrage des doublons + bottom_center + FSM V4 (3 s / 70 %, absence 5 s ou 8 s après occupation).')
++    st.caption('YOLO11n-Pose + filtrage des doublons + point d’appui hanches/cuisses + attribution à une seule table + FSM V4 (3 s / 70 %, absence 5 s ou 8 s après occupation). Une posture « assise * » est déduite de jambes masquées par la table.')
+     if st.button('Lancer l’analyse complète',type='primary',disabled=not(zones and confirmed)):
+         run=OUT/(datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:6]); run.mkdir()
+         run_source=run/source.name
+Only in tv/config: zones_restaurant_demo.json
+diff -ru -x outputs -x __pycache__ -x .pytest_cache -x models tv_orig/src/posture.py tv/src/posture.py
+--- tv_orig/src/posture.py	2026-12-09 21:51:29.677214290 +0000
++++ tv/src/posture.py	2026-12-09 21:52:45.805788236 +0000
+@@ -9,6 +9,36 @@
+     return float(np.degrees(np.arccos(np.clip(np.dot(ba, bc)/norm, -1, 1))))
+ 
+ 
++OCCLUDED_CONF = 0.20
++
++
++def posture_details(kpts):
++    """Retourne (posture, motif). Ajoute deux règles aux angles des genoux V3 :
++    - angle tronc-cuisse (épaule-hanche-genou) quand les chevilles sont cachées ;
++    - jambes masquées (genoux et chevilles invisibles, hanches et épaules visibles) :
++      cas typique d'un client assis derrière une table. Marqué comme déduit."""
++    base = classify_posture(kpts)
++    if base != "Incertaine":
++        return base, "genoux"
++    thigh = []
++    for sh, hip, knee in [(5,11,13), (6,12,14)]:
++        idx = [sh, hip, knee]
++        if np.min(kpts[idx,2]) < KP_CONF:
++            continue
++        angle = calculate_angle(*kpts[idx,:2])
++        if np.isfinite(angle):
++            thigh.append(angle)
++    if thigh and all(a <= 115 for a in thigh):
++        return "Assise", "tronc-cuisse"
++    if thigh and all(a >= 160 for a in thigh):
++        return "Debout", "tronc-cuisse"
++    upper_ok = np.max(kpts[[5,6],2]) >= KP_CONF and np.max(kpts[[11,12],2]) >= 0.30
++    legs_hidden = np.max(kpts[[13,14,15,16],2]) < OCCLUDED_CONF
++    if upper_ok and legs_hidden:
++        return "Assise", "jambes masquées"
++    return "Incertaine", "points insuffisants"
++
++
+ def classify_posture(kpts):
+     angles = []
+     for hip, knee, ankle in [(11,13,15), (12,14,16)]:
+diff -ru -x outputs -x __pycache__ -x .pytest_cache -x models tv_orig/src/state_machine_v4.py tv/src/state_machine_v4.py
+--- tv_orig/src/state_machine_v4.py	2026-12-09 21:51:29.677638789 +0000
++++ tv/src/state_machine_v4.py	2026-12-09 21:53:12.024108162 +0000
+@@ -16,14 +16,19 @@
+             if prev is None or t-prev>max_gap:
+                 recent.clear(); first=t; empty_since=None; absent_since=None
+             prev=t
+-            seated=r.seated_count>0 and not ambiguous
++            # Les personnes comptées sont déjà attribuées à une seule table : une personne
++            # ambiguë voisine ne doit pas effacer un client assis bien attribué.
++            seated=r.seated_count>0
++            inferred=int(getattr(r,'seated_inferred_count',0) or 0)
++            seated_only_inferred=seated and inferred>=r.seated_count
+             possible=r.uncertain_count>0 or ambiguous
+             empty=r.person_count==0 and not ambiguous
+-            recent.append((t,int(seated)))
++            recent.append((t,int(seated),int(seated_only_inferred)))
+             while recent and recent[0][0]<t-window_s-1e-8:
+                 recent.popleft()
+             full=t-first>=window_s-1e-8 and recent[0][0]<=t-window_s+dt+1e-8
+-            ratio=sum(v for _,v in recent)/len(recent)
++            ratio=sum(v for _,v,_ in recent)/len(recent)
++            inferred_share=sum(i for _,_,i in recent)/max(1,sum(v for _,v,_ in recent))
+             if empty:
+                 if empty_since is None: empty_since=t
+             else: empty_since=None
+@@ -32,7 +37,8 @@
+             supported=full and ratio>=threshold and seated
+             empty_confirmed=empty_since is not None and t-empty_since >= (depart_s if occupied_history else empty_s)-1e-8
+             if supported:
+-                state='Occupée'; uncertain=False; occupied_history=True
++                # Occupation déduite surtout de jambes masquées : gardée mais signalée.
++                state='Occupée'; uncertain=inferred_share>.5; occupied_history=True
+             elif empty_confirmed:
+                 state='Sans client détecté'; uncertain=False; occupied_history=False
+             elif occupied_history:
+diff -ru -x outputs -x __pycache__ -x .pytest_cache -x models tv_orig/src/vision.py tv/src/vision.py
+--- tv_orig/src/vision.py	2026-12-09 21:51:29.678109366 +0000
++++ tv/src/vision.py	2026-12-09 21:55:38.100804488 +0000
+@@ -1,7 +1,7 @@
+ """Détection multi-image des tables et perception des personnes (V3)."""
+ import cv2
+ import numpy as np
+-from .posture import classify_posture, same_person
++from .posture import posture_details, same_person, KP_CONF
+ 
+ 
+ def video_info(path):
+@@ -25,6 +25,27 @@
+     return float(inter/area) if area>0 else 0.
+ 
+ 
++def containment(a,b):
++    """Part de la boîte a contenue dans la boîte b."""
++    a,b=np.asarray(a,float),np.asarray(b,float)
++    inter=np.prod(np.maximum(0,np.minimum(a[2:],b[2:])-np.maximum(a[:2],b[:2])))
++    area=np.prod(np.maximum(0,a[2:]-a[:2]))
++    return float(inter/area) if area>0 else 0.
++
++
++def zone_overlaps(zones,w,h,min_share=.10):
++    """Paires de zones dont l'intersection dépasse min_share de la plus petite zone."""
++    masks={}
++    for z in zones:
++        m=np.zeros((h,w),np.uint8); cv2.fillPoly(m,[np.asarray(z['polygon'],np.int32)],1); masks[z['table_id']]=m
++    ids=list(masks); out=[]
++    for i,a in enumerate(ids):
++        for b in ids[i+1:]:
++            inter=int((masks[a]&masks[b]).sum()); small=min(int(masks[a].sum()),int(masks[b].sum()))
++            if small and inter/small>=min_share: out.append((a,b,round(inter/small,2)))
++    return out
++
++
+ def detect_tables(path, model, device, imgsz=960, conf=.20, samples=5):
+     info,first=video_info(path)
+     names=model.names
+@@ -53,6 +74,13 @@
+                     k=len(clusters); clusters.append(dict(box=box,boxes=[box],scores=[score]))
+                 used.add(k)
+     finally: cap.release()
++    # Doublons : une proposition contenue à plus de 70 % dans une autre plus fiable est fusionnée.
++    clusters.sort(key=lambda c:(-len(c['scores']),-max(c['scores'])))
++    kept=[]
++    for c in clusters:
++        if any(containment(c['box'],k['box'])>=.70 for k in kept): continue
++        kept.append(c)
++    clusters=kept
+     # Les détections ponctuelles sont conservées comme propositions à vérifier.
+     clusters.sort(key=lambda c:(round(float((c['box'][1]+c['box'][3])/2)/60),float(c['box'][0])))
+     tables=[]
+@@ -91,6 +119,41 @@
+     return validate_zones(zones,w,h)
+ 
+ 
++AMBIGUITY_RATIO = .80
++
++
++def person_anchor(item):
++    """Point d'appui de la personne pour choisir sa table.
++    - Assise avec genoux visibles : milieu hanches-genoux (les cuisses pointent vers la table).
++    - Hanches visibles : milieu des hanches (pieds souvent cachés ou devant la table voisine).
++    - Sinon : milieu du bas de la boîte (règle V3)."""
++    kp=item['kpts']; x1,y1,x2,y2=item['box']
++    hips=[kp[i,:2] for i in (11,12) if kp[i,2]>=KP_CONF]
++    knees=[kp[i,:2] for i in (13,14) if kp[i,2]>=.30]
++    if hips and knees and item.get('posture')=='Assise':
++        return tuple(float(v) for v in (np.mean(hips,axis=0)+np.mean(knees,axis=0))/2)
++    if len(hips)==2:
++        return tuple(float(v) for v in np.mean(hips,axis=0))
++    return float((x1+x2)/2),float(y2)
++
++
++def assign_table(anchor,hits,polygons):
++    """Une personne dans plusieurs zones superposées est attribuée à la zone où elle est
++    la plus « profonde » (distance au bord, normalisée par la taille de la zone) : une zone
++    très large qui déborde sur la table voisine ne capte plus ses clients. Ambiguë
++    seulement si les deux meilleures zones sont presque à égalité."""
++    if not hits: return None,False
++    if len(hits)==1: return hits[0],False
++    pt=tuple(map(float,anchor)); scores=[]
++    for t in hits:
++        p=polygons[t]; size=np.sqrt(max(1.,abs(cv2.contourArea(p))))
++        scores.append((cv2.pointPolygonTest(p,pt,True)/size,t))
++    scores.sort(reverse=True)
++    (s1,t1),(s2,_)=scores[0],scores[1]
++    if s1<=1e-9 or s2/s1>AMBIGUITY_RATIO: return None,True
++    return t1,False
++
++
+ def infer_people(img, model, polygons, device, imgsz=960, conf=.20):
+     result=model.predict(img,imgsz=imgsz,conf=conf,device=device,verbose=False)[0]
+     if result.keypoints is None or not len(result.boxes): return [],0
+@@ -99,9 +162,10 @@
+     for i in np.argsort(-scores):
+         item={'box':boxes[i],'score':float(scores[i]),'kpts':kp[i]}
+         if any(same_person(item,old) for old in people): continue
+-        item['posture']=classify_posture(item['kpts']); x1,y1,x2,y2=item['box']
+-        item['anchor']=(float((x1+x2)/2),float(y2))
++        item['posture'],item['posture_reason']=posture_details(item['kpts'])
++        item['anchor']=person_anchor(item)
+         item['hits']=[tid for tid,p in polygons.items() if cv2.pointPolygonTest(p,item['anchor'],False)>=0]
++        item['table'],item['ambiguous']=assign_table(item['anchor'],item['hits'],polygons)
+         people.append(item)
+     return people,len(boxes)-len(people)
+ 
+@@ -109,9 +173,10 @@
+ def observations(people,polygons,frame,time_s):
+     rows=[]
+     for tid in polygons:
+-        matched=[p for p in people if p['hits']==[tid]]
++        matched=[p for p in people if p.get('table')==tid]
+         counts={s:sum(p['posture']==s for p in matched) for s in ('Assise','Debout','Incertaine')}
+-        rows.append(dict(frame=frame,time_s=time_s,table_id=tid,person_count=len(matched),seated_count=counts['Assise'],standing_count=counts['Debout'],uncertain_count=counts['Incertaine'],ambiguous=any(len(p['hits'])>1 and tid in p['hits'] for p in people)))
++        inferred=sum(p['posture']=='Assise' and p.get('posture_reason')=='jambes masquées' for p in matched)
++        rows.append(dict(frame=frame,time_s=time_s,table_id=tid,person_count=len(matched),seated_count=counts['Assise'],standing_count=counts['Debout'],uncertain_count=counts['Incertaine'],seated_inferred_count=inferred,ambiguous=any(p.get('ambiguous') and tid in p['hits'] for p in people)))
+     return rows
+ 
+ 
+@@ -130,6 +195,6 @@
+         x1,y1,x2,y2=map(int,p['box']); c={'Assise':(0,210,0),'Debout':(80,80,230),'Incertaine':(0,165,255)}[p['posture']]
+         cv2.rectangle(canvas,(x1,y1),(x2,y2),c,2); cv2.circle(canvas,tuple(map(int,p['anchor'])),4,c,-1)
+         label={'Assise':'assise','Debout':'debout','Incertaine':'incertaine'}[p['posture']]
+-        cv2.putText(canvas,label+' '+(p['hits'][0] if len(p['hits'])==1 else '?'),(x1,max(16,y1-5)),0,.48,c,2)
++        cv2.putText(canvas,label+(' *' if p.get('posture_reason')=='jambes masquées' else '')+' '+(p.get('table') or '?'),(x1,max(16,y1-5)),0,.48,c,2)
+     if timestamp is not None: cv2.putText(canvas,f'TableVision | {timestamp:.2f} s',(12,26),0,.7,(255,255,255),2)
+     return canvas
+diff -ru -x outputs -x __pycache__ -x .pytest_cache -x models tv_orig/tests/test_pipeline.py tv/tests/test_pipeline.py
+--- tv_orig/tests/test_pipeline.py	2026-12-09 21:51:29.727380944 +0000
++++ tv/tests/test_pipeline.py	2026-12-09 21:55:28.913172362 +0000
+@@ -65,3 +65,40 @@
+     if kind=='brief_gap': s[:130]=1
+     g=pd.DataFrame(dict(frame=range(n),time_s=np.arange(n)/10,table_id='T1',person_count=s+d+u,seated_count=s,standing_count=d,uncertain_count=u,ambiguous=False))
+     assert run_fsm_v4(g).iloc[-1].state==expected
++
++
++# --- Améliorations après le premier test réel (zones superposées, jambes masquées) ---
++from src.vision import assign_table, zone_overlaps, infer_people
++from src.posture import posture_details
++
++class DupTable:
++    names={60:'dining table'}
++    def predict(self,*a,**kw): return [SimpleNamespace(boxes=Boxes([[30,20,75,55],[32,22,70,35]]))]
++
++def test_duplicate_table_merged(video):
++    tables,*_=detect_tables(video,DupTable(),'cpu')
++    assert len(tables)==1
++
++def test_overlapping_zones_assign_to_deepest():
++    P={'A':np.array([[0,0],[100,0],[100,100],[0,100]],np.float32),'B':np.array([[90,0],[160,0],[160,100],[90,100]],np.float32)}
++    # (95,50) : 5 px du bord dans A (taille 100) et dans B (taille ~84) -> égalité, ambiguë
++    assert assign_table((95,50),['A','B'],P)==(None,True)
++    # (91,20) : 1 px dans B contre 9 px dans A -> A
++    assert assign_table((91,20),['A','B'],P)==('A',False)
++    assert assign_table((120,50),['B'],P)==('B',False)
++    assert zone_overlaps([dict(table_id=k,polygon=v.tolist()) for k,v in P.items()],170,110)
++
++def test_hidden_legs_seated():
++    kp=np.zeros((17,3)); kp[[5,6,11,12],2]=.9
++    kp[5,:2]=[40,10]; kp[6,:2]=[60,10]; kp[11,:2]=[42,40]; kp[12,:2]=[58,40]
++    assert posture_details(kp)==('Assise','jambes masquées')
++    kp[[11,12],2]=.1
++    assert posture_details(kp)[0]=='Incertaine'
++
++def test_seated_not_erased_by_neighbour_ambiguity():
++    n=60; g=pd.DataFrame(dict(frame=range(n),time_s=np.arange(n)/10,table_id='T1',person_count=1,seated_count=1,standing_count=0,uncertain_count=0,ambiguous=True))
++    assert run_fsm_v4(g).iloc[-1].state=='Occupée'
++
++def test_inferred_seated_flagged_uncertain():
++    n=60; g=pd.DataFrame(dict(frame=range(n),time_s=np.arange(n)/10,table_id='T1',person_count=1,seated_count=1,seated_inferred_count=1,standing_count=0,uncertain_count=0,ambiguous=False))
++    last=run_fsm_v4(g).iloc[-1]; assert last.state=='Occupée' and bool(last.uncertain)

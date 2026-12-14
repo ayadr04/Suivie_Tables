@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environnement & secrets
+.env
+.env.*
+!.env.example
+
+# Modèles & médias
+*.pt
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Données d'analyses, vidéos, bases SQLite et configurations locales
+outputs/*
+!outputs/.gitkeep
+*.db
+*.sqlite
+*.sqlite3
+config/api_settings.json
+config/zones_actives.json
+
+# Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/.output/
+frontend/.vinxi/
+frontend/.tanstack/
+frontend/.nitro/
+
+# Système & éditeurs
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
