@@ -290,8 +290,7 @@ Ne pas publier de vidéos identifiantes, de réservations, de bases de données 
 ## Auteure
 
 **Aya Eddriouch**  
-Master Machine Learning & Intelligence Artificielle (MLIA)  
-Projet académique en vision par ordinateur et intelligence artificielle.
+Master Machine Learning & Intelligence Artificielle (MLIA) 
 
 ---
 
